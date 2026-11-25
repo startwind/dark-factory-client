@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import '@xterm/xterm/css/xterm.css';
+
+@layer base {
+  /* Palette from Claudette: violet-tinted ink, coral as the only accent. */
+  :root {
+    --background: 255 20% 93.5%;
+    --foreground: 252 25% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 252 25% 12%;
+    --primary: 13 80% 55%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 255 20% 90%;
+    --secondary-foreground: 252 15% 25%;
+    --muted: 255 20% 90%;
+    --muted-foreground: 253 10% 42%;
+    --accent: 255 20% 86%;
+    --accent-foreground: 252 25% 12%;
+    --destructive: 354 70% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 255 16% 84%;
+    --input: 255 16% 84%;
+    --ring: 13 80% 55%;
+    --radius: 0.625rem;
+  }
+
+  .dark {
+    --background: 251 30% 4.5%;
+    --foreground: 0 0% 100%;
+    --card: 251 27% 10%;
+    --card-foreground: 0 0% 100%;
+    --primary: 13 80% 58%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 255 19% 15.5%;
+    --secondary-foreground: 251 15% 78%;
+    --muted: 255 19% 15.5%;
+    --muted-foreground: 260 8% 61%;
+    --accent: 254 20% 19.5%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 354 70% 55%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 251 21% 17.5%;
+    --input: 251 21% 17.5%;
+    --ring: 13 80% 58%;
+  }
+
+  html { font-size: 17px; }
+  * { @apply border-border; }
+  body { @apply bg-background text-foreground; }
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: hsl(var(--border)) transparent;
+}
+
+.xterm { height: 100%; padding: 0; }
+.xterm .xterm-viewport { background-color: transparent !important; }
+
+/* Markdown of a ticket description. */
+.nf-prose { @apply text-sm leading-relaxed; }
+.nf-prose p { @apply my-2; }
+.nf-prose h1 { @apply mb-2 mt-5 text-lg font-semibold; }
+.nf-prose h2 { @apply mb-2 mt-5 text-base font-semibold; }
+.nf-prose h3 { @apply mb-1 mt-4 text-sm font-semibold; }
+.nf-prose ul { @apply my-2 ml-5 list-disc; }
+.nf-prose ol { @apply my-2 ml-5 list-decimal; }
+.nf-prose li { @apply my-0.5; }
+.nf-prose code { @apply rounded bg-muted px-1 py-0.5 font-mono text-xs; }
+.nf-prose pre { @apply my-2 overflow-x-auto rounded-lg bg-muted p-3 font-mono text-xs; }
+.nf-prose pre code { @apply bg-transparent p-0; }
+.nf-prose a { @apply text-primary underline-offset-4 hover:underline; }
+.nf-prose blockquote { @apply my-2 border-l-2 border-border pl-3 text-muted-foreground; }
+.nf-prose input[type='checkbox'] { @apply mr-2 align-middle; accent-color: hsl(var(--primary)); }
+.nf-prose ul:has(input[type='checkbox']) { @apply ml-1 list-none; }
