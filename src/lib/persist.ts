@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 
 /** Keys mirrored into files in the app config dir. */
-const KEYS = ['nova-factory.settings', 'nova-factory.project-dirs', 'nova-factory.paths', 'nova-factory.last-agent'];
+const KEYS = ['nova-factory.settings', 'nova-factory.project-dirs', 'nova-factory.paths', 'nova-factory.last-agent', 'nova-factory.me', 'nova-factory.sidebar-width', 'nova-factory.run-view', 'nova-factory.run-sessions', 'nova-factory.sidebar-collapsed'];
 
 /**
  * Call once before the stores are created: copies the files into

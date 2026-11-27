@@ -2,11 +2,19 @@
 import { fetch } from '@tauri-apps/plugin-http';
 import { baseUrl, type Settings } from '../settings';
 import { mockApi } from './mock';
-import type { NovaApi, Project, Run, Workspace } from './types';
+import type { Assignee, NovaApi, PrTicket, Project, Run, Workspace } from './types';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
 const str = (v: unknown, fallback = ''): string => (v == null ? fallback : String(v));
+
+function toAssignee(a: unknown): Assignee | null {
+  if (a == null) return null;
+  if (typeof a !== 'object') return { id: String(a), name: String(a) };
+  const o = a as Json;
+  const id = str(o.id ?? o.userId);
+  return { id, name: str(o.name ?? o.displayName ?? o.email ?? o.username ?? id) };
+}
 
 /**
  * The real client. Responses are wrapped in an object keyed by what they
@@ -25,6 +33,42 @@ function realApi(settings: Settings): NovaApi {
   }
 
   return {
+    async listPrTickets(projectId, prNumber) {
+      return (await get(`/projects/${encodeURIComponent(projectId)}/pull-requests/${prNumber}/tickets`, 'tickets')).map(
+        (t): PrTicket => ({
+          key: str(t.key),
+          name: str(t.name ?? t.key),
+          description: t.description ?? undefined,
+          url: t.url ?? undefined,
+          type: str(t.type, 'Ticket'),
+          status: str(t.status),
+          createdAt: t.createdAt ?? undefined,
+          createdBy: toAssignee(t.createdBy) ?? undefined,
+          pageUrl: t.pageUrl ?? undefined,
+        }),
+      );
+    },
+    async assignRun(runId, expectedAssigneeId) {
+      const res = await fetch(`${base}/api/v1/runs/${encodeURIComponent(runId)}/assign`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: expectedAssigneeId ? JSON.stringify({ expectedAssigneeId }) : undefined,
+      });
+      if (res.status === 401) throw new Error('Invalid token (401)');
+      if (res.status === 409) {
+        const body = (await res.json().catch(() => ({}))) as Json;
+        const current = toAssignee(body.currentAssignee ?? body.error?.currentAssignee);
+        if (current) return { ok: false, currentAssignee: current };
+      }
+      if (!res.ok) throw new Error(`Assign failed: HTTP ${res.status}`);
+      const body = (await res.json().catch(() => ({}))) as Json;
+      const assignee = toAssignee(body.assignee ?? body.run?.assignee);
+      return { ok: true, assignee: assignee ?? undefined };
+    },
+    async unassignRun(runId) {
+      const res = await fetch(`${base}/api/v1/runs/${encodeURIComponent(runId)}/assign`, { method: 'DELETE', headers });
+      if (!res.ok) throw new Error(`Release failed: HTTP ${res.status}`);
+    },
     async listWorkspaces() {
       const ws = (await get('/workspaces', 'workspaces')).map(
         (w): Workspace => ({ id: str(w.id), name: str(w.name), personal: Boolean(w.personal), role: str(w.role) }),
@@ -54,6 +98,7 @@ function realApi(settings: Settings): NovaApi {
           description: r.ticket?.description ?? undefined,
           ticketUrl: r.ticket?.url ?? undefined,
           openedAt: r.openedAt ?? undefined,
+          assignee: toAssignee(r.assignee),
         };
       });
     },

@@ -1,8 +1,10 @@
 import { open } from '@tauri-apps/plugin-shell';
-import { ExternalLink, GitBranch, GitPullRequest, SquareTerminal, X } from 'lucide-react';
+import { ExternalLink, GitBranch, GitPullRequest, SquareTerminal, UserMinus, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { createClient } from '../api/client';
 import type { RunStatus } from '../api/types';
+import { useSettings } from '../settings';
 import { cn } from '../lib/utils';
 import { useStore, type Target } from '../store';
 
@@ -27,11 +29,23 @@ function Link({ href, children }: { href: string; children: React.ReactNode }) {
 }
 
 export function TicketView({ target, onTakeOver }: { target: Target; onTakeOver: () => void }) {
-  const { opened, openTarget, closeTarget } = useStore();
+  const { opened, openTarget, closeTarget, assignments, setAssignment } = useStore();
+  const settings = useSettings((s) => s.settings);
   const t = target.ticket;
   if (!t) return null;
   const { run } = t;
   const status = STATUS[run.status];
+  const local = assignments[run.id];
+  const assignee = local ? local.assignee : run.assignee;
+  const mine = local?.mine ?? false;
+  const release = async () => {
+    try {
+      await createClient(settings).unassignRun(run.id);
+      setAssignment(run.id, null, false);
+    } catch {
+      /* stays assigned; the next refresh shows the real state */
+    }
+  };
   const sessions = opened.filter((o) => o.view !== 'ticket' && o.ticket?.run.id === run.id);
 
   return (
@@ -66,6 +80,15 @@ export function TicketView({ target, onTakeOver }: { target: Target; onTakeOver:
                 <dd>{new Date(run.openedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</dd>
               </>
             )}
+            <dt className="text-muted-foreground">Assignee</dt>
+            <dd className="flex items-center gap-2">
+              {assignee ? assignee.name : <span className="text-muted-foreground">Unassigned</span>}
+              {assignee && mine && (
+                <button onClick={() => void release()} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
+                  <UserMinus className="h-3 w-3" />Release
+                </button>
+              )}
+            </dd>
             <dt className="text-muted-foreground">Run ID</dt>
             <dd className="font-mono text-xs text-muted-foreground">{run.id}</dd>
           </dl>

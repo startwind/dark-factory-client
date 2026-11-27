@@ -2,8 +2,6 @@
 @tailwind components;
 @tailwind utilities;
 
-@import '@xterm/xterm/css/xterm.css';
-
 @layer base {
   /* Palette from Claudette: violet-tinted ink, coral as the only accent. */
   :root {

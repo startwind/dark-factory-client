@@ -67,7 +67,7 @@ fn pty_spawn(
         (Some(s), Some(a)) => format!("if {s}; then {a}; else echo 'Setup failed, agent not started.'; fi; exec \"$0\" -l"),
         (Some(s), None) => format!("{s}; exec \"$0\" -l"),
         (None, Some(a)) => format!("{a}; exec \"$0\" -l"),
-        (None, None) => "ls -lah; exec \"$0\" -l".to_string(),
+        (None, None) => "exec \"$0\" -l".to_string(),
     };
     cmd.args(["-l", "-c", script.as_str(), &shell]);
     cmd.env("CLICOLOR", "1");
@@ -158,6 +158,25 @@ const AGENTS: &[(&str, &str)] = &[
     ("cursor-agent", "Cursor Agent"),
 ];
 
+/// Does Claude have a saved conversation for this session id / folder?
+/// "exact" = that session, "any" = some session in the folder, "none" = nothing to resume.
+#[tauri::command]
+fn claude_session(dir: String, id: Option<String>) -> String {
+    let real = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone().into());
+    let encoded: String = real.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let Some(home) = std::env::var_os("HOME") else { return "none".into() };
+    let folder = std::path::Path::new(&home).join(".claude/projects").join(encoded);
+    if let Some(id) = id {
+        if id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && folder.join(format!("{id}.jsonl")).is_file() {
+            return "exact".into();
+        }
+    }
+    let any = std::fs::read_dir(&folder)
+        .map(|rd| rd.filter_map(Result::ok).any(|e| e.path().extension().is_some_and(|x| x == "jsonl")))
+        .unwrap_or(false);
+    if any { "any".into() } else { "none".into() }
+}
+
 /// Looks the known agent CLIs up the way the user's own shell would
 /// (interactive login shell, so nvm/Homebrew/etc. paths are included).
 #[tauri::command]
@@ -224,6 +243,8 @@ fn store_write(app: AppHandle, key: String, data: String) -> Result<(), String> 
 #[derive(Serialize)]
 struct GitStatus {
     is_repo: bool,
+    /// Currently checked-out branch (empty when detached).
+    branch: String,
     /// `git status --porcelain` lines for tracked files that have changes.
     dirty: Vec<String>,
 }
@@ -232,16 +253,81 @@ fn git(dir: &str, args: &[&str]) -> Result<std::process::Output, String> {
     std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct RevertPreview {
+    /// What the folder is reset to: the upstream branch, else HEAD.
+    base: String,
+    files: u32,
+    insertions: u32,
+    deletions: u32,
+    /// Changed tracked files, as `git diff --name-status` lines.
+    changed: Vec<String>,
+    untracked: Vec<String>,
+    /// Local commits that are not on the upstream branch.
+    ahead: u32,
+}
+
+fn revert_base(dir: &str) -> String {
+    git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string())
+}
+
+/// How much work a revert would throw away.
+#[tauri::command]
+async fn git_revert_preview(dir: String) -> Result<RevertPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = revert_base(&dir);
+        let text = |args: &[&str]| -> Result<String, String> {
+            let o = git(&dir, args)?;
+            if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+        };
+        let stat = text(&["diff", &base, "--shortstat"])?;
+        let num = |word: &str| -> u32 {
+            stat.split(',').find(|p| p.contains(word)).and_then(|p| p.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+        };
+        let changed = text(&["diff", &base, "--name-status"])?.lines().map(|l| l.replace('\t', "  ")).collect();
+        let untracked = text(&["ls-files", "--others", "--exclude-standard"])?.lines().map(|l| l.to_string()).collect();
+        let ahead = if base == "HEAD" { 0 } else { text(&["rev-list", "--count", &format!("{base}..HEAD")])?.trim().parse().unwrap_or(0) };
+        Ok(RevertPreview { files: num("file"), insertions: num("insertion"), deletions: num("deletion"), base, changed, untracked, ahead })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Throws the work away: reset to the upstream branch (else HEAD) and remove untracked files.
+#[tauri::command]
+async fn git_revert(dir: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = revert_base(&dir);
+        for args in [vec!["reset", "--hard", base.as_str()], vec!["clean", "-fd"]] {
+            let o = git(&dir, &args)?;
+            if !o.status.success() {
+                return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Are there local changes that would block a checkout?
 #[tauri::command]
 async fn git_status(dir: String) -> Result<GitStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let out = git(&dir, &["status", "--porcelain", "--untracked-files=no"])?;
         if !out.status.success() {
-            return Ok(GitStatus { is_repo: false, dirty: vec![] });
+            return Ok(GitStatus { is_repo: false, branch: String::new(), dirty: vec![] });
         }
         let dirty = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
-        Ok(GitStatus { is_repo: true, dirty })
+        let branch = git(&dir, &["branch", "--show-current"])
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        Ok(GitStatus { is_repo: true, branch, dirty })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -274,7 +360,7 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(Sessions::default())
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, open_path, detect_agents, store_read, store_write, git_status, git_stash])
+        .invoke_handler(tauri::generate_handler![git_revert_preview, git_revert, claude_session, pty_spawn, pty_write, pty_resize, pty_kill, open_path, detect_agents, store_read, store_write, git_status, git_stash])
         .run(tauri::generate_context!())
         .expect("error while running Nova Factory");
 }

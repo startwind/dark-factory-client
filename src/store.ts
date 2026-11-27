@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Run } from './api/types';
+import type { Assignee, PrTicket, Run } from './api/types';
 import { putItem } from './lib/persist';
 
 /** Local folder entry, persisted. */
@@ -36,6 +36,16 @@ interface State {
   /** Local checkout per project id, chosen the first time a ticket is taken over. */
   projectDirs: Record<string, string>;
   setProjectDir: (projectId: string, path: string) => void;
+  /** Assignment changes made in this session, so views update without a reload. */
+  assignments: Record<string, { assignee: Assignee | null; mine: boolean }>;
+  setAssignment: (runId: string, assignee: Assignee | null, mine: boolean) => void;
+  /** Set by the sidebar to make the app ask which agent to start for this ticket. */
+  askAgent: Target | null;
+  /** An issue the user clicked: the app asks whether to fix it locally. */
+  fixIssue: { issue: PrTicket; target: Target; dir: string } | null;
+  /** Runs marked completed in this session: hidden from the sidebar. */
+  completedRuns: Record<string, true>;
+  markCompleted: (runId: string) => void;
   /** Targets a terminal has been opened for in this session. */
   opened: Target[];
   selectedId: string | null;
@@ -111,6 +121,12 @@ export const useStore = create<State>((set, get) => ({
     set({ projectDirs });
     putItem(DIRS_KEY, JSON.stringify(projectDirs));
   },
+  askAgent: null,
+  fixIssue: null,
+  completedRuns: {},
+  markCompleted: (runId) => set({ completedRuns: { ...get().completedRuns, [runId]: true } }),
+  assignments: {},
+  setAssignment: (runId, assignee, mine) => set({ assignments: { ...get().assignments, [runId]: { assignee, mine } } }),
   opened: [],
   selectedId: null,
   add: (path, label = '') => {

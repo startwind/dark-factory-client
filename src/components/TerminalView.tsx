@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-shell';
 import { FitAddon } from '@xterm/addon-fit';
@@ -119,6 +120,26 @@ export function TerminalView({ id, cwd, env, command, args, setup, active }: Pro
       term.dispose();
     };
   }, [id]);
+
+  // Dropping files (e.g. screenshots) onto the window pastes their shell-quoted
+  // paths into the active terminal, which agents like Codex pick up as attachments.
+  useEffect(() => {
+    if (!active) return;
+    let off: (() => void) | undefined;
+    let gone = false;
+    void getCurrentWebview()
+      .onDragDropEvent((e) => {
+        if (e.payload.type !== 'drop' || !e.payload.paths.length) return;
+        const text = e.payload.paths.map((p) => `'${p.replace(/'/g, `'\\''`)}'`).join(' ') + ' ';
+        termRef.current?.paste(text);
+        termRef.current?.focus();
+      })
+      .then((u) => (gone ? u() : (off = u)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, [active]);
 
   useEffect(() => {
     if (!active) return;

@@ -13,7 +13,7 @@ export interface Settings {
 const KEY = 'nova-factory.settings';
 const DEFAULTS: Settings = { server: 'cloud', customUrl: '', customPort: '', token: '' };
 
-export const CLOUD_URL = 'https://www.novafactory.cloud';
+export const CLOUD_URL = 'https://app.novafactory.cloud';
 
 function load(): Settings {
   try {
@@ -33,7 +33,20 @@ export function baseUrl(s: Settings): string {
   return port ? `${url}:${port}` : url;
 }
 
+const ME_KEY = 'nova-factory.me';
+
+function loadMe(): string {
+  try {
+    return localStorage.getItem(ME_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 interface State {
+  /** The token owner's user id, learned from the assign response. */
+  meId: string;
+  setMeId: (id: string) => void;
   settings: Settings;
   dialogOpen: boolean;
   save: (s: Settings) => void;
@@ -41,6 +54,11 @@ interface State {
 }
 
 export const useSettings = create<State>((set) => ({
+  meId: loadMe(),
+  setMeId: (meId) => {
+    putItem(ME_KEY, meId);
+    set({ meId });
+  },
   settings: load(),
   dialogOpen: false,
   save: (settings) => {

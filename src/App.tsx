@@ -1,18 +1,29 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { CheckCheck, FolderOpen, TerminalSquare } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { promptArgs, rememberAgent, useAgents, type Agent } from './agents';
+import { CheckCheck, FolderOpen, Loader2, TerminalSquare } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { newSessionId, resolveResume, promptArgs, rememberAgent, rememberRunSession, runSession, sessionArgs, useAgents, type Agent } from './agents';
 import { AgentDialog } from './components/AgentDialog';
+import { CompletedDialog } from './components/CompletedDialog';
+import { RevertDialog } from './components/RevertDialog';
+import { RevertMenu } from './components/RevertMenu';
+import { AgentSwitcher } from './components/AgentSwitcher';
+import { AssignDialog } from './components/AssignDialog';
+import { FixDialog } from './components/FixDialog';
 import { DirtyDialog } from './components/DirtyDialog';
 import { TicketView } from './components/TicketView';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
 import { TerminalView } from './components/TerminalView';
 import { prettyPath, useStore, type Target } from './store';
-import type { Run } from './api/types';
+import { createClient } from './api/client';
+import type { Assignee, PrTicket, Run } from './api/types';
+import { useSettings } from './settings';
 
 const COMPLETED_PROMPT = 'Commit in reasonable chunks and push. Use the skill to send the rework information to the nova factory server.';
+const COMMIT_OPEN_PROMPT = 'Commit in reasonable chunks and push. Do not send the rework information to the nova factory server: the increment stays open.';
+const MERGE_PROMPT = ' Afterwards merge the branch into main, push main and leave main checked out.';
 
 /** Types a message into a running agent session and submits it. */
 async function sendToAgent(id: string, text: string) {
@@ -21,8 +32,46 @@ async function sendToAgent(id: string, text: string) {
   setTimeout(() => void invoke('pty_write', { id, data: '\r' }), 150);
 }
 
+/** The agent counts as finished after this long without terminal output. */
+const IDLE_MS = 12_000;
+
 const CHECKOUT =
   'git fetch origin "$NOVA_BRANCH" && (git checkout "$NOVA_BRANCH" || git checkout -b "$NOVA_BRANCH" --track "origin/$NOVA_BRANCH") && (git merge --ff-only "origin/$NOVA_BRANCH" || true)';
+
+/**
+ * Arguments for starting an agent on a ticket and bookkeeping of its session. The acceptance-criteria
+ * review prompt is only for the first use of a ticket; later starts continue or begin without it.
+ */
+async function launchArgs(run: Run, agent: Agent, dir: string): Promise<string[]> {
+  const prev = runSession(run.id);
+  let lost = false; // the earlier Claude conversation was never saved: treat as a first use
+  if (prev?.agentId === agent.id) {
+    const resume = await resolveResume(agent.id, dir, prev.sessionId);
+    if (resume) return resume;
+    lost = agent.id === 'claude';
+  }
+  const sessionId = newSessionId(agent.id);
+  rememberRunSession(run.id, { agentId: agent.id, sessionId });
+  return [...sessionArgs(agent.id, sessionId), ...(prev && !lost ? [] : promptArgs(agent.id, reviewPrompt(run)))];
+}
+
+function fixPrompt(issue: PrTicket, run: Run): string {
+  return [
+    `Fix the following issue that was reported on pull request #${run.number ?? '?'}${run.branch ? ` (branch ${run.branch})` : ''}. You are in the project checkout on that branch.`,
+    '',
+    `Issue: ${issue.key} (${issue.type}${issue.status ? `, ${issue.status}` : ''})`,
+    `Title: ${issue.name}`,
+    issue.url ? `Ticket: ${issue.url}` : '',
+    issue.pageUrl ? `Reported on page: ${issue.pageUrl}` : '',
+    '',
+    'Description (including the marker comments):',
+    issue.description?.trim() || '(none)',
+    '',
+    'Fix it locally with a minimal, focused change and run the relevant checks. Do not push or merge. Then summarize what you changed.',
+  ]
+    .filter((l, i, a) => l !== '' || a[i - 1] !== '')
+    .join('\n');
+}
 
 function reviewPrompt(run: Run): string {
   return [
@@ -43,12 +92,59 @@ function reviewPrompt(run: Run): string {
 }
 
 export function App() {
-  const { opened, selectedId, openTarget, projectDirs, setProjectDir } = useStore();
+  const { opened, selectedId, openTarget, projectDirs, setProjectDir, setAssignment, markCompleted, closeTarget } = useStore();
+  const settings = useSettings((s) => s.settings);
+  const askAgent = useStore((s) => s.askAgent);
+  const agents = useAgents((s) => s.agents);
+  const fixIssue = useStore((s) => s.fixIssue);
+  // The sidebar asks for an agent choice (checked-out ticket without a remembered agent).
+  useEffect(() => {
+    if (!askAgent) return;
+    setTakeOver(askAgent);
+    useStore.setState({ askAgent: null });
+  }, [askAgent]);
   const selected = opened.find((t) => t.id === selectedId);
   const detect = useAgents((s) => s.detect);
   const [takeOver, setTakeOver] = useState<Target | null>(null);
   // Set when the project folder has local changes that block the checkout.
   const [dirty, setDirty] = useState<{ ticket: Target; agent: Agent | null; dir: string; files: string[] } | null>(null);
+  // Id of the session waiting for the "Completed" confirmation.
+  const [confirmComplete, setConfirmComplete] = useState<string | null>(null);
+  // Sessions whose agent is still committing/pushing: target id -> run id. They close once the agent goes quiet.
+  const [completing, setCompleting] = useState<Record<string, string>>({});
+  const finishCompleting = (id: string) => {
+    const runId = completing[id];
+    if (runId) markCompleted(runId);
+    closeTarget(id);
+    setCompleting(({ [id]: _, ...rest }) => rest);
+  };
+  const completingKey = Object.keys(completing).join('|');
+  useEffect(() => {
+    const ids = completingKey ? completingKey.split('|') : [];
+    if (!ids.length) return;
+    const timers: Record<string, ReturnType<typeof setTimeout>> = {};
+    const arm = (id: string) => {
+      clearTimeout(timers[id]);
+      timers[id] = setTimeout(() => finishRef.current(id), IDLE_MS);
+    };
+    ids.forEach(arm);
+    let off: (() => void) | undefined;
+    let gone = false;
+    void listen<{ id: string }>('pty-data', (e) => {
+      if (ids.includes(e.payload.id)) arm(e.payload.id);
+    }).then((u) => (gone ? u() : (off = u)));
+    return () => {
+      gone = true;
+      off?.();
+      Object.values(timers).forEach(clearTimeout);
+    };
+  }, [completingKey]);
+  const finishRef = useRef(finishCompleting);
+  finishRef.current = finishCompleting;
+  // Assigning in Nova Factory failed or collides with another assignee.
+  const [assign, setAssign] = useState<{ ticket: Target; agent: Agent | null; holder?: Assignee; error?: string } | null>(null);
+  const [assigning, setAssigning] = useState(false);
+  const [revertDir, setRevertDir] = useState<string | null>(null);
   const [stashing, setStashing] = useState(false);
   const [stashError, setStashError] = useState<string | null>(null);
 
@@ -65,7 +161,56 @@ export function App() {
     return dir;
   }
 
-  async function startSession(ticket: Target, agent: Agent | null, skipCheck = false) {
+  /** Hands an issue to an agent: into the ticket's running session of that agent, or a new session. */
+  function fixLocally(agent: Agent) {
+    if (!fixIssue) return;
+    const { issue, target, dir } = fixIssue;
+    const run = target.ticket!.run;
+    const prompt = fixPrompt(issue, run);
+    useStore.setState({ fixIssue: null });
+    rememberAgent(agent.id);
+
+    const running = opened.find((o) => o.view !== 'ticket' && o.ticket?.run.id === run.id && o.command === agent.path);
+    if (running) {
+      openTarget(running);
+      // As one bracketed paste so the line breaks do not submit early.
+      void sendToAgent(running.id, `\x1b[200~${prompt}\x1b[201~`);
+      return;
+    }
+    const sessionId = newSessionId(agent.id);
+    rememberRunSession(run.id, { agentId: agent.id, sessionId });
+    openTarget({
+      id: `session:${run.id}:${Date.now()}`,
+      title: `${agent.name} · Fix ${issue.key}`,
+      subtitle: prettyPath(dir),
+      cwd: dir,
+      revealable: true,
+      env: { ...target.env, NOVA_AGENT: agent.id },
+      command: agent.path,
+      args: [...sessionArgs(agent.id, sessionId), ...promptArgs(agent.id, prompt)],
+      view: 'terminal',
+      ticket: target.ticket,
+    });
+  }
+
+  /** Replaces a running session by one with another agent, in the same folder. */
+  async function switchAgent(old: Target, agent: Agent | null) {
+    const run = old.ticket!.run;
+    if (agent) rememberAgent(agent.id);
+    const args = agent ? await launchArgs(run, agent, old.cwd ?? '') : undefined;
+    openTarget({
+      ...old,
+      id: `session:${run.id}:${Date.now()}`,
+      title: `${agent?.name ?? 'Shell'} · ${run.title}`,
+      env: { ...old.env, NOVA_AGENT: agent?.id ?? '' },
+      setup: undefined,
+      command: agent?.path,
+      args,
+    });
+    closeTarget(old.id);
+  }
+
+  async function startSession(ticket: Target, agent: Agent | null, skipCheck = false, assigned = false) {
     const { run, project } = ticket.ticket!;
     // First time for this project: ask where the repository lives.
     const dir = projectDirs[run.projectId] ?? (await chooseDir(run.projectId, project));
@@ -74,8 +219,9 @@ export function App() {
     // The checkout fails on uncommitted changes: ask instead of letting it.
     if (!skipCheck && run.branch) {
       try {
-        const st = await invoke<{ is_repo: boolean; dirty: string[] }>('git_status', { dir });
-        if (st.dirty.length > 0) {
+        const st = await invoke<{ is_repo: boolean; branch: string; dirty: string[] }>('git_status', { dir });
+        // Already on the target branch: nothing gets switched, so local changes are fine.
+        if (st.dirty.length > 0 && st.branch !== run.branch) {
           setTakeOver(null);
           setStashError(null);
           setDirty({ ticket, agent, dir, files: st.dirty });
@@ -86,7 +232,14 @@ export function App() {
       }
     }
 
+    // Assign the run to the token owner so it shows up in Nova Factory too.
+    if (!assigned) {
+      setTakeOver(null);
+      if (!(await claim(ticket, agent))) return;
+    }
+
     if (agent) rememberAgent(agent.id);
+    const args = agent ? await launchArgs(run, agent, dir) : undefined;
     setTakeOver(null);
     openTarget({
       id: `session:${run.id}:${Date.now()}`,
@@ -97,10 +250,49 @@ export function App() {
       env: { ...ticket.env, NOVA_AGENT: agent?.id ?? '' },
       setup: run.branch ? CHECKOUT : undefined,
       command: agent?.path,
-      args: agent ? promptArgs(agent.id, reviewPrompt(run)) : undefined,
+      args,
       view: 'terminal',
       ticket: ticket.ticket,
     });
+  }
+
+  /** Returns true when the session may start; otherwise opens the assign dialog. */
+  async function claim(ticket: Target, agent: Agent | null, takeFrom?: Assignee): Promise<boolean> {
+    const run = ticket.ticket!.run;
+    const meId = useSettings.getState().meId;
+    // Already assigned to me (as listed): nothing to do.
+    if (!takeFrom && run.assignee && meId && run.assignee.id === meId) return true;
+    try {
+      const res = await createClient(settings).assignRun(run.id, takeFrom?.id);
+      if (res.ok) {
+        if (res.assignee?.id) useSettings.getState().setMeId(res.assignee.id);
+        setAssignment(run.id, { id: 'me', name: 'You' }, true);
+        return true;
+      }
+      // The holder is me (the id I know, or the one the list showed me, which only lists my own): no question needed.
+      const holder = res.currentAssignee;
+      if ((meId && holder.id === meId) || (run.assignee && run.assignee.id === holder.id)) {
+        useSettings.getState().setMeId(holder.id);
+        setAssignment(run.id, { id: holder.id, name: holder.name }, true);
+        return true;
+      }
+      setAssign({ ticket, agent, holder });
+    } catch (e) {
+      setAssign({ ticket, agent, error: String(e instanceof Error ? e.message : e) });
+    }
+    return false;
+  }
+
+  async function resolveAssign() {
+    if (!assign) return;
+    const { ticket, agent, holder } = assign;
+    setAssigning(true);
+    const ok = await claim(ticket, agent, holder);
+    setAssigning(false);
+    if (ok) {
+      setAssign(null);
+      await startSession(ticket, agent, true, true);
+    }
   }
 
   async function stashAndContinue() {
@@ -155,10 +347,29 @@ export function App() {
                 <span className="truncate text-xs text-muted-foreground">{selected.subtitle}</span>
               </div>
               <div className="flex shrink-0 items-center gap-1">
-              {selected.view !== 'ticket' && selected.command && (
+              {selected.view !== 'ticket' && selected.ticket && (
+                <AgentSwitcher agents={agents} currentPath={selected.command} onPick={(a) => switchAgent(selected, a)} />
+              )}
+              {selected.view !== 'ticket' && selected.ticket && selected.cwd && (
+                <RevertMenu
+                  canCommit={!!selected.command}
+                  onRevert={() => setRevertDir(selected.cwd!)}
+                  onCommitOpen={() => void sendToAgent(selected.id, COMMIT_OPEN_PROMPT)}
+                />
+              )}
+              {completing[selected.id] ? (
+                <button
+                  title="Close now, without waiting for the agent"
+                  onClick={() => finishCompleting(selected.id)}
+                  className="flex items-center gap-1.5 rounded-lg bg-primary/60 px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/70"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Completing… close now
+                </button>
+              ) : selected.view !== 'ticket' && selected.command && (
                 <button
                   title="Tell the agent to commit, push and send the rework information"
-                  onClick={() => void sendToAgent(selected.id, COMPLETED_PROMPT)}
+                  onClick={() => setConfirmComplete(selected.id)}
                   className="flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/85"
                 >
                   <CheckCheck className="h-3.5 w-3.5" />
@@ -200,6 +411,19 @@ export function App() {
       </main>
 
       <SettingsDialog />
+      {confirmComplete && (
+        <CompletedDialog
+          onConfirm={(mergeToMain) => {
+            void sendToAgent(confirmComplete, COMPLETED_PROMPT + (mergeToMain ? MERGE_PROMPT : ''));
+            // The view stays open while the agent commits and pushes; it closes
+            // (and the entry disappears) once the agent has gone quiet.
+            const done = opened.find((t) => t.id === confirmComplete)?.ticket?.run.id;
+            if (done) setCompleting((c) => ({ ...c, [confirmComplete]: done }));
+            setConfirmComplete(null);
+          }}
+          onClose={() => setConfirmComplete(null)}
+        />
+      )}
       {dirty && (
         <DirtyDialog
           dir={prettyPath(dirty.dir)}
@@ -210,6 +434,29 @@ export function App() {
           onStash={() => void stashAndContinue()}
           onCleanup={openCleanupShell}
           onClose={() => setDirty(null)}
+        />
+      )}
+      {fixIssue && (
+        <FixDialog
+          issue={fixIssue.issue}
+          branch={fixIssue.target.ticket?.run.branch}
+          onFix={fixLocally}
+          onClose={() => useStore.setState({ fixIssue: null })}
+        />
+      )}
+      {revertDir && <RevertDialog dir={revertDir} onDone={() => setRevertDir(null)} onClose={() => setRevertDir(null)} />}
+      {assign && (
+        <AssignDialog
+          holder={assign.holder?.name}
+          error={assign.error}
+          busy={assigning}
+          onTakeOver={() => void resolveAssign()}
+          onSkip={() => {
+            const { ticket, agent } = assign;
+            setAssign(null);
+            void startSession(ticket, agent, true, true);
+          }}
+          onClose={() => setAssign(null)}
         />
       )}
       {takeOver && <AgentDialog

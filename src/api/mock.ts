@@ -65,6 +65,20 @@ export const mockApi: NovaApi = {
     await wait(250);
     return PROJECTS[workspaceId] ?? [];
   },
+  async listPrTickets() {
+    await wait(250);
+    return [
+      { key: 'demo#150', name: 'Button is cut off', type: 'Bug', status: 'Open', createdAt: new Date().toISOString(), createdBy: { id: 'u1', name: 'Nils' } },
+      { key: 'demo#149', name: 'Token is shown in the URL', type: 'Security', status: 'Open', createdAt: new Date(Date.now() - 86400_000).toISOString(), createdBy: { id: 'u1', name: 'Nils' } },
+    ];
+  },
+  async assignRun() {
+    await wait(200);
+    return { ok: true };
+  },
+  async unassignRun() {
+    await wait(200);
+  },
   async listReviews(projectId) {
     await wait(250);
     return RUNS[projectId] ?? [];

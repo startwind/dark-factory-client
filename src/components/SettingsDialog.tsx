@@ -43,7 +43,7 @@ function Form({ initial, onSave, onClose }: { initial: Settings; onSave: (s: Set
           <legend className="mb-1 text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/70">Server</legend>
           {(
             [
-              ['cloud', 'novafactory.cloud'],
+              ['cloud', 'app.novafactory.cloud'],
               ['custom', 'Custom'],
             ] as [ServerKind, string][]
           ).map(([value, label]) => (
