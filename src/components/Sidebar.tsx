@@ -239,6 +239,13 @@ function ProjectTickets({ wsName, node, onBack }: { wsName: string; node: Projec
     putItem(VIEW_KEY, v);
   };
 
+  // Taking a ticket over opens an agent session for it: only then step into the ticket.
+  const sessionRunId = opened.find((t) => t.id === selectedId && t.view !== 'ticket')?.ticket?.run.id;
+  useEffect(() => {
+    if (sessionRunId && runs?.some((r) => r.id === sessionRunId)) setRunId(sessionRunId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionRunId]);
+
   const stepRun = runId ? runs?.find((r) => r.id === runId) : undefined;
   if (stepRun)
     return (
@@ -298,8 +305,9 @@ function ProjectTickets({ wsName, node, onBack }: { wsName: string; node: Projec
                   tabIndex={0}
                   onClick={async () => {
                     const t = ticketTarget(wsName, project.name, run);
-                    setRunId(run.id);
+                    // Not taken over yet: only show the ticket, stay in the list.
                     if (!(dir && isOut)) return openTarget(t);
+                    setRunId(run.id);
                     // Already checked out: straight to the code, no take-over needed.
                     const existing = opened.find((o) => o.view !== 'ticket' && o.ticket?.run.id === run.id);
                     if (existing) return openTarget(existing);
@@ -364,6 +372,13 @@ function Workspaces({ tick, onCount, onLoading }: { tick: number; onCount: (n: n
   // The project whose tickets are shown; null = the project list.
   const completed = useStore((st) => st.completedRuns);
   const [chosen, setChosen] = useState<string | null>(null);
+  // A link asked for this project: step into it.
+  const focusProject = useStore((st) => st.focusProject);
+  useEffect(() => {
+    if (!focusProject) return;
+    setChosen(focusProject);
+    useStore.setState({ focusProject: null });
+  }, [focusProject]);
 
   const configured = settings.server === 'cloud' || baseUrl(settings) !== '';
 
@@ -487,6 +502,12 @@ export function Sidebar() {
     setCollapsedState(c);
     putItem(COLLAPSED_KEY, c ? '1' : '0');
   };
+  // A link focuses a project: make sure the sidebar is visible.
+  const linkedProject = useStore((st) => st.focusProject);
+  useEffect(() => {
+    if (linkedProject) setCollapsed(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linkedProject]);
   const [count, setCount] = useState(0);
 
   const startDrag = useCallback((e: React.MouseEvent) => {

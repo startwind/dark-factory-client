@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { open } from '@tauri-apps/plugin-dialog';
 import { CheckCheck, FolderOpen, Loader2, TerminalSquare } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -16,7 +17,7 @@ import { TicketView } from './components/TicketView';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar } from './components/Sidebar';
 import { TerminalView } from './components/TerminalView';
-import { prettyPath, useStore, type Target } from './store';
+import { prettyPath, ticketTarget, useStore, type Target } from './store';
 import { createClient } from './api/client';
 import type { Assignee, PrTicket, Run } from './api/types';
 import { useSettings } from './settings';
@@ -147,6 +148,62 @@ export function App() {
   const [revertDir, setRevertDir] = useState<string | null>(null);
   const [stashing, setStashing] = useState(false);
   const [stashError, setStashError] = useState<string | null>(null);
+
+  /**
+   * novafactory://review?project=<id>&run=<id> (the button in the web app's review tab):
+   * find the run, then take it over like a click in the sidebar: folder, checkout, assign, agent.
+   */
+  async function openReviewLink(raw: string) {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return;
+    }
+    if (url.protocol !== 'novafactory:' || url.hostname !== 'review') return;
+    const projectId = url.searchParams.get('project');
+    const runId = url.searchParams.get('run');
+    if (!projectId) return;
+    const client = createClient(useSettings.getState().settings);
+    try {
+      const reviews = await client.listReviews(projectId);
+      // Without a run the link is only unambiguous if the project has exactly one review.
+      const run = runId ? reviews.find((r) => r.id === runId) : reviews.length === 1 ? reviews[0] : undefined;
+      if (!run) return;
+      let ws = '';
+      let project = projectId;
+      for (const w of await client.listWorkspaces()) {
+        const p = (await client.listProjects(w.id)).find((x) => x.id === projectId);
+        if (p) {
+          ws = w.name;
+          project = p.name;
+          break;
+        }
+      }
+      const t = ticketTarget(ws, project, run);
+      // Sidebar: step into the project; the run is highlighted through the opened target.
+      useStore.setState({ focusProject: projectId });
+      const existing = useStore.getState().opened.find((o) => o.view !== 'ticket' && o.ticket?.run.id === run.id);
+      if (existing) return openTarget(existing);
+      openTarget(t);
+      setTakeOver(t);
+    } catch {
+      /* not reachable or not allowed: the sidebar shows the error on its own */
+    }
+  }
+  const linkRef = useRef(openReviewLink);
+  linkRef.current = openReviewLink;
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let gone = false;
+    // The link that launched the app, then the ones that arrive while it runs.
+    void getCurrent().then((urls) => urls?.forEach((u) => void linkRef.current(u))).catch(() => {});
+    void onOpenUrl((urls) => urls.forEach((u) => void linkRef.current(u))).then((u) => (gone ? u() : (off = u)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, []);
 
   // Find the installed agent CLIs once, at app start.
   useEffect(() => {

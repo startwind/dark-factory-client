@@ -39,6 +39,8 @@ interface State {
   /** Assignment changes made in this session, so views update without a reload. */
   assignments: Record<string, { assignee: Assignee | null; mine: boolean }>;
   setAssignment: (runId: string, assignee: Assignee | null, mine: boolean) => void;
+  /** Project the sidebar should step into (e.g. from a novafactory:// link); the sidebar clears it. */
+  focusProject: string | null;
   /** Set by the sidebar to make the app ask which agent to start for this ticket. */
   askAgent: Target | null;
   /** An issue the user clicked: the app asks whether to fix it locally. */
@@ -121,6 +123,7 @@ export const useStore = create<State>((set, get) => ({
     set({ projectDirs });
     putItem(DIRS_KEY, JSON.stringify(projectDirs));
   },
+  focusProject: null,
   askAgent: null,
   fixIssue: null,
   completedRuns: {},

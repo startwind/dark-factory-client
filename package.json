@@ -18,6 +18,7 @@
   "dependencies": {
     "@fontsource/space-grotesk": "^5",
     "@tauri-apps/api": "^2.1.1",
+    "@tauri-apps/plugin-deep-link": "^2",
     "@tauri-apps/plugin-dialog": "^2.0.1",
     "@tauri-apps/plugin-http": "^2.0.1",
     "@tauri-apps/plugin-shell": "^2.0.1",
